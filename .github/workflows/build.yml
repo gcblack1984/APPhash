@@ -31,7 +31,15 @@ jobs:
         run: python -m pip install -r requirements-build.txt
 
       - name: Esegui i test
-        run: python -m unittest discover -s tests -v
+        run: python tests/run_tests.py --report Rapporto_test.txt
+
+      - name: Carica il rapporto dei test
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: APPhash-rapporto-test
+          path: Rapporto_test.txt
+          if-no-files-found: ignore
 
       - name: Leggi la versione
         id: version
@@ -138,10 +146,17 @@ jobs:
           name: APPhash-unsigned
           path: APPhash
 
+      - name: Scarica il rapporto dei test
+        uses: actions/download-artifact@v4
+        with:
+          name: APPhash-rapporto-test
+          path: rapporto
+
       - name: Prepara i file della release
         run: |
           ZIP="APPhash-${GITHUB_REF_NAME}-windows-x64.zip"
           zip -r -q "$ZIP" APPhash
+          cp rapporto/Rapporto_test.txt "Rapporto_test_${GITHUB_REF_NAME}.txt"
           sha256sum "$ZIP" > SHA256SUMS.txt
           cat SHA256SUMS.txt
           if [ "${{ needs.sign.result }}" = "success" ]; then
@@ -149,6 +164,8 @@ jobs:
           else
             echo "Questa versione **non è firmata digitalmente**: Windows SmartScreen può mostrare un avviso al primo avvio." > note.md
           fi
+          echo "" >> note.md
+          echo "Il file Rapporto_test_${GITHUB_REF_NAME}.txt riporta l'esito dei test automatici eseguiti su questa versione." >> note.md
           echo "" >> note.md
           echo "Vedi la [Code signing policy](https://github.com/${GITHUB_REPOSITORY}/blob/main/CODE_SIGNING_POLICY.md) e il [registro delle modifiche](https://github.com/${GITHUB_REPOSITORY}/blob/main/CHANGELOG.md)." >> note.md
 
@@ -159,11 +176,11 @@ jobs:
           # Se la release esiste gia' (creata a mano dal sito) aggiunge i file, altrimenti la crea.
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
-              APPhash-*.zip SHA256SUMS.txt
+              APPhash-*.zip SHA256SUMS.txt Rapporto_test_*.txt
           else
             gh release create "$GITHUB_REF_NAME" \
               --repo "$GITHUB_REPOSITORY" \
               --title "APPhash ${GITHUB_REF_NAME#v}" \
               --notes-file note.md \
-              APPhash-*.zip SHA256SUMS.txt
+              APPhash-*.zip SHA256SUMS.txt Rapporto_test_*.txt
           fi
