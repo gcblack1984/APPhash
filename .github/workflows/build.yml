@@ -21,9 +21,9 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -35,7 +35,7 @@ jobs:
 
       - name: Carica il rapporto dei test
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: APPhash-rapporto-test
           path: Rapporto_test.txt
@@ -64,7 +64,7 @@ jobs:
 
       - name: Carica l'artefatto non firmato
         id: upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: APPhash-unsigned
           path: dist/APPhash
@@ -82,14 +82,14 @@ jobs:
           -PublisherDisplayName "${{ vars.MSIX_PUBLISHER_DISPLAY_NAME || 'Giovanni Ciccarese' }}"
 
       - name: Carica il pacchetto MSIX da inviare allo Store
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: APPhash-msix-store
           path: dist/msix/*.msix
           if-no-files-found: error
 
       - name: Carica la versione MSIX di prova (da registrare in locale)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: APPhash-msix-prova
           path: dist/msix/layout
@@ -115,7 +115,7 @@ jobs:
           output-artifact-directory: signed
 
       - name: Carica l'artefatto firmato
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: APPhash-signed
           path: signed
@@ -134,20 +134,20 @@ jobs:
     steps:
       - name: Scarica l'artefatto firmato
         if: needs.sign.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: APPhash-signed
           path: APPhash
 
       - name: Scarica l'artefatto non firmato
         if: needs.sign.result != 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: APPhash-unsigned
           path: APPhash
 
       - name: Scarica il rapporto dei test
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: APPhash-rapporto-test
           path: rapporto
