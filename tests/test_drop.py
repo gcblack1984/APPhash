@@ -12,30 +12,60 @@ sys.path.insert(0, ROOT)
 import apphash as A  # noqa: E402
 
 
-class PickDroppedTest(unittest.TestCase):
+class SelectionTest(unittest.TestCase):
+    """Unione degli elementi trascinati o scelti in una selezione unica."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        os.makedirs(os.path.join(d, "A"))
+        os.makedirs(os.path.join(d, "B"))
+        self.a = os.path.join(d, "A", "uno.txt")
+        self.b = os.path.join(d, "B", "due.txt")
+        for f in (self.a, self.b):
+            with open(f, "w") as fh:
+                fh.write("x")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
     def test_vuoto(self):
-        self.assertEqual(A.pick_dropped([]), (None, None))
-        self.assertEqual(A.pick_dropped(["", "  "]), (None, None))
+        """Trascinamento senza elementi validi: la selezione non cambia."""
+        self.assertEqual(A.merge_selection([], []), ([], 0, 0))
+        self.assertEqual(A.merge_selection([self.a], ["", "  "]), ([self.a], 0, 0))
 
-    def test_un_elemento(self):
-        p = os.path.join("C:", "Atti", "Fascicolo.zip")
-        path, msg = A.pick_dropped([p])
-        self.assertEqual(path, os.path.normpath(p))
-        self.assertIn("Calcola hash", msg)
+    def test_piu_elementi_in_una_volta(self):
+        """Trascinamento di più elementi insieme: vengono presi tutti."""
+        sel, added, dup = A.merge_selection([], [self.a, self.b])
+        self.assertEqual(sel, [self.a, self.b])
+        self.assertEqual((added, dup), (2, 0))
 
-    def test_piu_elementi(self):
-        a = os.path.join("C:", "Atti", "uno.pdf")
-        b = os.path.join("C:", "Atti", "due.pdf")
-        path, msg = A.pick_dropped([a, b])
-        self.assertEqual(path, os.path.normpath(a))
-        self.assertIn("2 elementi", msg)
-        self.assertIn("uno.pdf", msg)
+    def test_cartelle_diverse_in_piu_volte(self):
+        """Trascinamenti successivi da cartelle diverse si sommano nella stessa selezione."""
+        sel, _, _ = A.merge_selection([], [self.a])
+        sel, added, _ = A.merge_selection(sel, [self.b])
+        self.assertEqual(sel, [self.a, self.b])
+        self.assertEqual(added, 1)
+
+    def test_doppioni_ignorati(self):
+        """Un elemento trascinato due volte compare una volta sola."""
+        sel, added, dup = A.merge_selection([self.a], [self.a, self.b])
+        self.assertEqual(sel, [self.a, self.b])
+        self.assertEqual((added, dup), (1, 1))
+
+    def test_descrizione(self):
+        """La descrizione della selezione conta file, cartelle e elementi mancanti."""
+        text = A.describe_selection([self.a, os.path.dirname(self.b),
+                                     os.path.join(self.tmp.name, "manca.txt")])
+        self.assertEqual(text, "3 elementi (1 file, 1 cartella, 1 non trovato)")
 
 
 class PollTest(unittest.TestCase):
     """I percorsi messi da parte vengono consegnati dal ciclo degli eventi."""
 
     def test_consegna_e_riprogramma(self):
+
+        """Gli elementi trascinati vengono consegnati alla finestra in ordine."""
         from unittest import mock
         widget = mock.Mock()
         received = []
@@ -49,6 +79,8 @@ class PollTest(unittest.TestCase):
         widget.after.assert_called_with(drop.POLL_MS, drop._poll)
 
     def test_errore_non_ferma_il_controllo(self):
+
+        """Un errore durante la consegna non blocca i trascinamenti successivi."""
         from unittest import mock
         widget = mock.Mock()
 
@@ -120,6 +152,8 @@ class WindowsDropTest(unittest.TestCase):
             raise OSError(ctypes.get_last_error(), "PostMessageW")
 
     def test_trascinamento_dal_ciclo_degli_eventi(self):
+
+        """Trascinamento reale su Windows: due rilasci consegnati senza chiusure del programma."""
         root = self.root
         received = []
         ticks = [0]

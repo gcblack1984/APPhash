@@ -20,7 +20,7 @@ import zipfile
 import zlib
 
 APP_NAME = "APPhash"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 APP_SUBTITLE = "Calcolo impronte hash di file, cartelle e archivi"
 APP_AUTHOR = "Ciccarese Giovanni"
 GUIDE_FILE = "Guida_APPhash.pdf"
@@ -110,6 +110,30 @@ def fmt_dt(d):
     return d.strftime("%d/%m/%Y %H:%M:%S") if d else "-"
 
 
+def unique_paths(paths):
+    """Percorsi assoluti, senza vuoti e senza doppioni, nell'ordine dato."""
+    out, seen = [], set()
+    for p in paths:
+        if not p or not str(p).strip():
+            continue
+        p = os.path.abspath(os.path.normpath(str(p).strip().strip('"')))
+        key = os.path.normcase(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def common_base(paths):
+    """Cartella che contiene tutti gli elementi, oppure "" (es. dischi diversi)."""
+    parents = [os.path.dirname(p.rstrip("\\/")) or p for p in paths]
+    try:
+        base = os.path.commonpath(parents)
+    except ValueError:
+        return ""
+    return base
+
+
 class Engine:
     """Calcola gli hash di un file, di una cartella o di un archivio."""
 
@@ -192,6 +216,115 @@ class Engine:
         self._notify("Completato", force=True)
         return res
 
+    # -- selezione di più elementi -----------------------------------------
+    def analyze_many(self, paths, recursive=True, hash_members=True):
+        """Analizza più file, cartelle e archivi insieme, anche da cartelle diverse.
+
+        Con un solo elemento equivale ad analyze(). Nel risultato ogni file compare
+        con il percorso relativo alla cartella comune a tutti gli elementi; i file
+        contenuti negli archivi scelti compaiono come «archivio › file».
+        """
+        paths = unique_paths(paths)
+        if not paths:
+            raise ValueError("nessun elemento da analizzare")
+        if len(paths) == 1:
+            return self.analyze(paths[0], recursive, hash_members)
+
+        started = _dt.datetime.now()
+        t0 = time.time()
+        base = common_base(paths)
+
+        def label(p):
+            return os.path.relpath(p, base) if base else p
+
+        res = {
+            "app": "%s %s" % (APP_NAME, APP_VERSION),
+            "source": "Selezione di %d elementi" % len(paths),
+            "name": "Selezione di %d elementi" % len(paths),
+            "kind": "selection",
+            "kind_label": "Selezione multipla",
+            "items": [label(p) for p in paths],
+            "base": base,
+            "algos": list(self.algos),
+            "started": started,
+            "host": platform.node(),
+            "recursive": recursive,
+            "main": {},
+            "main_error": None,
+            "contents": [],
+            "contents_note": None,
+            "modified": None,
+        }
+
+        # piano di lavoro: (nome mostrato, percorso, dimensione, archivio da aprire?)
+        plan, missing = [], []
+        for p in paths:
+            if os.path.isdir(p):
+                found = []
+                for root, dirs, names in os.walk(p):
+                    dirs.sort(key=str.casefold)
+                    for n in names:
+                        full = os.path.join(root, n)
+                        try:
+                            size = os.path.getsize(full)
+                        except OSError:
+                            size = None
+                        found.append((label(full), full, size, False))
+                    if not recursive:
+                        break
+                    if self.cancel.is_set():
+                        raise Cancelled()
+                found.sort(key=lambda t: t[0].casefold())
+                plan += found
+            elif os.path.isfile(p):
+                plan.append((label(p), p, os.path.getsize(p), is_archive(p)))
+            else:
+                missing.append(label(p))
+        seen = set()
+        plan = [t for t in plan if not (os.path.normcase(t[1]) in seen
+                                        or seen.add(os.path.normcase(t[1])))]
+        self.total = sum(t[2] or 0 for t in plan)
+        res["total_size"] = self.total
+
+        notes = []
+        for name, full, size, open_archive in plan:
+            entry = {"name": name, "size": size, "hashes": None, "error": None}
+            try:
+                entry["hashes"] = self._hash_file(full, name)
+            except Cancelled:
+                raise
+            except Exception as exc:
+                entry["error"] = "non leggibile (%s)" % exc.__class__.__name__
+            res["contents"].append(entry)
+            if open_archive and not entry["error"]:
+                sub = {"contents": [], "contents_note": None}
+                self._archive_contents(full, hash_members, sub)
+                for m in sub["contents"]:
+                    m["name"] = "%s › %s" % (name, m["name"])
+                    res["contents"].append(m)
+                if sub["contents_note"]:
+                    notes.append("%s: %s" % (name, sub["contents_note"]))
+        for name in missing:
+            res["contents"].append({"name": name, "size": None, "hashes": None,
+                                    "error": "non trovato"})
+
+        # impronta complessiva: come per le cartelle, sull'elenco ordinato
+        ordered = sorted(res["contents"], key=lambda e: e["name"].casefold())
+        for algo in self.algos:
+            h = ALGOS[algo]()
+            for e in ordered:
+                val = e["hashes"][algo] if e["hashes"] else "ERRORE"
+                h.update(("%s  %s\n" % (val, e["name"].replace("\\", "/"))).encode("utf-8"))
+            res["main"][algo] = h.hexdigest()
+
+        if not recursive:
+            notes.insert(0, "Sottocartelle escluse dall'analisi.")
+        res["contents_note"] = " ".join(notes) or None
+        res["finished"] = _dt.datetime.now()
+        res["elapsed"] = time.time() - t0
+        self._notify("Completato", force=True)
+        return res
+
     # -- cartella ---------------------------------------------------------
     def _do_folder(self, path, recursive, res):
         files = []
@@ -241,7 +374,11 @@ class Engine:
         res["total_size"] = arch_size
         self.total = arch_size
         res["main"] = self._hash_file(path, res["name"])
+        self._archive_contents(path, hash_members, res)
 
+    def _archive_contents(self, path, hash_members, res):
+        """Elenco (ed eventualmente hash) dei file contenuti in un archivio."""
+        low = path.lower()
         try:
             if low.endswith(".zip"):
                 self._zip_members(path, hash_members, res)
@@ -339,6 +476,8 @@ class Engine:
 def _main_title(res):
     if res["kind"] == "folder":
         return "Impronta complessiva della cartella"
+    if res["kind"] == "selection":
+        return "Impronta complessiva della selezione"
     if res["kind"] == "archive":
         return "Hash dell'archivio"
     return "Hash del file"
@@ -347,18 +486,32 @@ def _main_title(res):
 FOLDER_NOTE = ("L'impronta complessiva è calcolata sull'elenco ordinato dei "
                "file (hash e percorso relativo di ciascuno): cambia se un "
                "qualsiasi file viene modificato, aggiunto, rimosso o rinominato.")
+SELECTION_NOTE = ("L'impronta complessiva è calcolata sull'elenco ordinato dei file "
+                  "(hash e percorso relativo alla cartella di riferimento): non dipende "
+                  "dall'ordine in cui gli elementi sono stati scelti e cambia se un "
+                  "qualsiasi file viene modificato, aggiunto, rimosso o rinominato.")
+
+
+def _main_note(res):
+    return {"folder": FOLDER_NOTE, "selection": SELECTION_NOTE}.get(res["kind"])
 
 
 def _info_rows(res):
     rows = [
         ("Elemento analizzato", res["source"]),
         ("Tipo", res["kind_label"]),
-        ("Dimensione", fmt_size(res.get("total_size"))),
     ]
+    if res["kind"] == "selection":
+        rows += [
+            ("Cartella di riferimento", res.get("base") or "nessuna (dischi diversi)"),
+            ("Elementi selezionati", "; ".join(res.get("items", []))),
+        ]
+    rows.append(("Dimensione", fmt_size(res.get("total_size"))))
     if res["kind"] != "file":
         rows.append(("File contenuti", str(len(res["contents"]))))
+    if res["kind"] != "selection":
+        rows.append(("Ultima modifica", fmt_dt(res.get("modified"))))
     rows += [
-        ("Ultima modifica", fmt_dt(res.get("modified"))),
         ("Algoritmi", ", ".join(res["algos"])),
         ("Inizio calcolo", fmt_dt(res["started"])),
         ("Fine calcolo", fmt_dt(res["finished"])),
@@ -381,12 +534,12 @@ def report_txt(res, out):
     bar = "=" * 78
     L += [bar, "%s - REPORT IMPRONTE HASH" % APP_NAME.upper(), bar, ""]
     for k, v in _info_rows(res):
-        L.append("%-22s: %s" % (k, v))
+        L.append("%-24s: %s" % (k, v))
     L += ["", "-" * 78, _main_title(res).upper(), "-" * 78]
     for a in res["algos"]:
         L.append("%-9s: %s" % (a, res["main"].get(a, "-")))
-    if res["kind"] == "folder":
-        L += ["", FOLDER_NOTE]
+    if _main_note(res):
+        L += ["", _main_note(res)]
     if res["kind"] != "file":
         L += ["", "-" * 78, _contents_title(res).upper(), "-" * 78]
         if res.get("contents_note"):
@@ -436,8 +589,8 @@ footer{padding:14px 32px;color:#6b7688;font-size:12px}
         P.append("<tr><td class='k'>%s</td><td class='h'>%s</td></tr>"
                  % (a, res["main"].get(a, "-")))
     P.append("</table>")
-    if res["kind"] == "folder":
-        P.append("<p class='note'>%s</p>" % e(FOLDER_NOTE))
+    if _main_note(res):
+        P.append("<p class='note'>%s</p>" % e(_main_note(res)))
     P.append("</section>")
     if res["kind"] != "file":
         P.append("<section><h2>%s</h2>" % e(_contents_title(res)))
@@ -574,8 +727,8 @@ def report_pdf(res, out):
         ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
     ]))
     story.append(box)
-    if res["kind"] == "folder":
-        story += [Spacer(1, 4), Paragraph(x(FOLDER_NOTE), st_note)]
+    if _main_note(res):
+        story += [Spacer(1, 4), Paragraph(x(_main_note(res)), st_note)]
 
     if res["kind"] != "file":
         story.append(Paragraph(x(_contents_title(res)), st_h2))
@@ -673,21 +826,36 @@ def ui_scale(win):
         return 1.0
 
 
-def pick_dropped(paths):
-    """Sceglie l'elemento da analizzare fra quelli trascinati.
+def merge_selection(current, new):
+    """Aggiunge alla selezione corrente i nuovi elementi, senza doppioni.
 
-    Restituisce (percorso, messaggio per la riga di stato) oppure (None, None).
+    Restituisce (selezione aggiornata, quanti aggiunti, quanti già presenti).
     """
-    paths = [os.path.normpath(p) for p in paths if p and p.strip()]
-    if not paths:
-        return None, None
-    first = paths[0]
-    if len(paths) == 1:
-        return first, ("Elemento selezionato con il trascinamento. "
-                       "Premi «Calcola hash» per iniziare.")
-    return first, ("Hai trascinato %d elementi: viene considerato solo il primo "
-                   "(«%s»). Per analizzarne più insieme, raccoglili in una cartella."
-                   % (len(paths), os.path.basename(first.rstrip("\\/")) or first))
+    current = unique_paths(current)
+    merged = unique_paths(current + list(new))
+    added = len(merged) - len(current)
+    asked = len(unique_paths(new))
+    return merged, added, asked - added
+
+
+def describe_selection(paths):
+    """Riga descrittiva di una selezione multipla."""
+    nf = na = nd = nm = 0
+    for p in paths:
+        if os.path.isdir(p):
+            nd += 1
+        elif is_archive(p):
+            na += 1
+        elif os.path.isfile(p):
+            nf += 1
+        else:
+            nm += 1
+    parts = []
+    for n, one, many in ((nf, "file", "file"), (nd, "cartella", "cartelle"),
+                         (na, "archivio", "archivi"), (nm, "non trovato", "non trovati")):
+        if n:
+            parts.append("%d %s" % (n, one if n == 1 else many))
+    return "%d elementi (%s)" % (len(paths), ", ".join(parts))
 
 
 class WinFileDrop:
@@ -903,6 +1071,7 @@ class MainWindow:
         self.cancel = threading.Event()
         self.worker = None
         self.result = None
+        self.saved = False
         self.rows = {}  # id riga -> (nome, hashes)
 
         self.S = S = ui_scale(root)
@@ -946,10 +1115,12 @@ class MainWindow:
         f1 = ttk.LabelFrame(body, text=" 1. Cosa vuoi analizzare ", padding=10)
         f1.pack(fill="x")
         self.path_var = tk.StringVar()
+        self.sel = []  # elementi scelti (file, cartelle, archivi)
         ent = ttk.Entry(f1, textvariable=self.path_var)
         ent.grid(row=0, column=0, sticky="ew", padx=(0, 8))
         ent.bind("<Return>", lambda e: self._path_changed())
         ent.bind("<FocusOut>", lambda e: self._path_changed())
+        self.path_entry = ent
         ttk.Button(f1, text="Scegli file…", command=self.pick_file).grid(row=0, column=1)
         ttk.Button(f1, text="Scegli cartella…", command=self.pick_folder).grid(
             row=0, column=2, padx=(6, 0))
@@ -996,6 +1167,9 @@ class MainWindow:
         self.btn_run.pack(side="left")
         self.btn_stop = ttk.Button(bar, text="Annulla", command=self.stop, state="disabled")
         self.btn_stop.pack(side="left", padx=6)
+        self.btn_new = ttk.Button(bar, text="Nuova analisi", command=self.new_analysis,
+                                  state="disabled")
+        self.btn_new.pack(side="left")
         self.btn_save = ttk.Button(bar, text="Salva report…", style="Big.TButton",
                                    command=self.save, state="disabled")
         self.btn_save.pack(side="right")
@@ -1040,12 +1214,15 @@ class MainWindow:
         # invito al trascinamento, mostrato sulla tabella vuota
         self.drop_ok = False
         self.drop_hint = tk.Label(
-            self.tree, text="Trascina qui un file, una cartella o un archivio compresso",
+            self.tree, text="Trascina qui file, cartelle o archivi compressi, anche più di uno",
             bg="white", fg=C_MUTED, font=("Segoe UI", 11))
 
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         center(root, min(int(1000 * S), sw - 60), min(int(740 * S), sh - 110), dy=-20)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.bind("<Control-n>", self._shortcut_new)
+        root.bind("<Control-N>", self._shortcut_new)
+        self.tree.bind("<Delete>", self._remove_selected)
 
     # -- tabella ----------------------------------------------------------
     def _setup_columns(self, algos):
@@ -1065,17 +1242,117 @@ class MainWindow:
     # -- selezione origine ------------------------------------------------
     def pick_file(self):
         from tkinter import filedialog
-        p = filedialog.askopenfilename(title="Scegli il file o l'archivio da analizzare")
-        if p:
-            self.path_var.set(os.path.normpath(p))
-            self._path_changed()
+        ps = filedialog.askopenfilenames(
+            title="Scegli i file o gli archivi da analizzare (anche più di uno)")
+        if ps:
+            self.add_items(self.root.tk.splitlist(ps) if isinstance(ps, str) else ps)
 
     def pick_folder(self):
         from tkinter import filedialog
         p = filedialog.askdirectory(title="Scegli la cartella da analizzare")
         if p:
-            self.path_var.set(os.path.normpath(p))
-            self._path_changed()
+            self.add_items([p])
+
+    def add_items(self, paths):
+        """Aggiunge elementi alla selezione (pulsanti o trascinamento).
+
+        Dopo un'analisi conclusa si passa a una nuova analisi, come con il
+        pulsante omonimo (con richiesta di conferma se il report non è salvato).
+        """
+        if self.result is not None:
+            self.new_analysis()
+            if self.result is not None:  # l'utente ha scelto di non cancellare
+                return
+        self._path_changed(refresh=False)
+        merged, added, dup = merge_selection(self.sel, paths)
+        if not added and not dup:
+            return
+        self.sel = merged
+        self._refresh_selection()
+        if len(merged) == 1:
+            msg = "Elemento selezionato. Premi «Calcola hash» per iniziare."
+        elif added:
+            msg = ("Aggiunt%s %d element%s: la selezione ne contiene %d. "
+                   "Per toglierne uno selezionalo nell'elenco e premi Canc."
+                   % ("o" if added == 1 else "i", added, "o" if added == 1 else "i",
+                      len(merged)))
+        else:
+            msg = "Elementi già presenti nella selezione."
+        if dup and added:
+            msg += " Già presenti e non ripetuti: %d." % dup
+        self.status_var.set(msg)
+
+    def _path_changed(self, refresh=True):
+        """Legge la casella del percorso quando contiene un solo elemento."""
+        if len(self.sel) <= 1:
+            p = self.path_var.get().strip().strip('"')
+            self.sel = unique_paths([p]) if p else []
+        if refresh:
+            self._refresh_selection()
+
+    def _refresh_selection(self):
+        sel = self.sel
+        if len(sel) > 1:
+            names = "; ".join(os.path.basename(p.rstrip("\\/")) or p for p in sel)
+            self.path_entry.configure(state="normal")
+            self.path_var.set("%d elementi selezionati: %s" % (len(sel), names))
+            self.path_entry.configure(state="readonly")
+            self.kind_var.set("Selezione multipla: %s. Nel report saranno elencati tutti "
+                              "i file, con l'hash di ciascuno." % describe_selection(sel))
+        else:
+            self.path_entry.configure(state="normal")
+            self.path_var.set(sel[0] if sel else "")
+            p = sel[0] if sel else ""
+            if not p:
+                if self.drop_ok:
+                    self.kind_var.set("Seleziona uno o più file, archivi o cartelle, "
+                                      "oppure trascinali in un punto qualsiasi della finestra.")
+                else:
+                    self.kind_var.set("Seleziona uno o più file, archivi o cartelle.")
+            elif os.path.isdir(p):
+                self.kind_var.set("Tipo rilevato: cartella – nel report sarà incluso "
+                                  "l'elenco di tutti i file contenuti.")
+            elif is_archive(p):
+                self.kind_var.set("Tipo rilevato: archivio compresso – nel report sarà "
+                                  "incluso l'elenco di tutti i file contenuti.")
+            elif os.path.isfile(p):
+                self.kind_var.set("Tipo rilevato: file singolo (%s)."
+                                  % fmt_size_short(os.path.getsize(p)))
+            else:
+                self.kind_var.set("Percorso non trovato.")
+        self._show_preview()
+        if not (self.worker and self.worker.is_alive()):
+            self.btn_new.configure(
+                state="normal" if (sel or self.result is not None) else "disabled")
+
+    def _show_preview(self):
+        """Prima del calcolo, la tabella elenca gli elementi scelti."""
+        if self.result is not None:
+            return
+        self.tree.delete(*self.tree.get_children())
+        if len(self.sel) > 1:
+            base = common_base(self.sel)
+            for i, p in enumerate(self.sel):
+                name = os.path.relpath(p, base) if base else p
+                if os.path.isdir(p):
+                    size, tags = "cartella", ()
+                elif os.path.isfile(p):
+                    size, tags = fmt_size_short(os.path.getsize(p)), ()
+                else:
+                    size, tags = "non trovato", ("err",)
+                self.tree.insert("", "end", iid="sel:%d" % i, text=name,
+                                 values=[size], tags=tags)
+        self._show_drop_hint(True)
+
+    def _remove_selected(self, event=None):
+        if self.result is not None or len(self.sel) < 2:
+            return
+        for iid in self.tree.selection():
+            if iid.startswith("sel:"):
+                del self.sel[int(iid[4:])]
+                break
+        self._refresh_selection()
+        self.status_var.set("Elemento tolto: la selezione ne contiene %d." % len(self.sel))
 
     # -- trascinamento ---------------------------------------------------
     def enable_drop(self):
@@ -1083,8 +1360,7 @@ class MainWindow:
         self.dropper = WinFileDrop(self.root, self.on_drop)
         self.drop_ok = self.dropper.ok
         if self.drop_ok:
-            self._path_changed()
-            self._show_drop_hint(True)
+            self._refresh_selection()
 
     def _show_drop_hint(self, on):
         if on and self.drop_ok and not self.tree.get_children():
@@ -1095,51 +1371,37 @@ class MainWindow:
     def on_drop(self, paths):
         if self.worker and self.worker.is_alive():
             self.status_var.set("Calcolo in corso: attendi la fine o premi «Annulla» "
-                                "prima di trascinare un altro elemento.")
+                                "prima di trascinare altri elementi.")
             return
-        path, msg = pick_dropped(paths)
-        if not path:
-            return
-        self.path_var.set(path)
-        self._path_changed()
-        self.status_var.set(msg)
+        self.add_items(paths)
         try:
             self.root.lift()
         except Exception:
             pass
 
-    def _path_changed(self):
-        p = self.path_var.get().strip().strip('"')
-        if not p:
-            if self.drop_ok:
-                self.kind_var.set("Seleziona un file, un archivio compresso o una cartella, "
-                                  "oppure trascinalo in un punto qualsiasi della finestra.")
-            else:
-                self.kind_var.set("Seleziona un file, un archivio compresso o una cartella.")
-        elif os.path.isdir(p):
-            self.kind_var.set("Tipo rilevato: cartella – nel report sarà incluso "
-                              "l'elenco di tutti i file contenuti.")
-        elif is_archive(p):
-            self.kind_var.set("Tipo rilevato: archivio compresso – nel report sarà "
-                              "incluso l'elenco di tutti i file contenuti.")
-        elif os.path.isfile(p):
-            self.kind_var.set("Tipo rilevato: file singolo (%s)."
-                              % fmt_size_short(os.path.getsize(p)))
-        else:
-            self.kind_var.set("Percorso non trovato.")
-
     # -- calcolo ----------------------------------------------------------
     def start(self):
         from tkinter import messagebox
-        path = self.path_var.get().strip().strip('"')
-        if not path or not os.path.exists(path):
+        self._path_changed(refresh=False)
+        paths = list(self.sel)
+        if not paths:
+            messagebox.showwarning(APP_NAME, "Seleziona almeno un file o una cartella.")
+            return
+        missing = [p for p in paths if not os.path.exists(p)]
+        if len(paths) == 1 and missing:
             messagebox.showwarning(APP_NAME, "Seleziona un file o una cartella esistente.")
+            return
+        if missing and not messagebox.askyesno(
+                APP_NAME, "Questi elementi non esistono più:\n\n%s\n\nProseguire con "
+                "gli altri? Nel report saranno segnalati come non trovati."
+                % "\n".join(missing[:10]), icon="warning"):
             return
         algos = [a for a, v in self.algo_vars.items() if v.get()]
         if not algos:
             messagebox.showwarning(APP_NAME, "Seleziona almeno un algoritmo.")
             return
         self.result = None
+        self.saved = False
         self.rows.clear()
         self.tree.delete(*self.tree.get_children())
         self._show_drop_hint(False)
@@ -1156,7 +1418,7 @@ class MainWindow:
 
         def run():
             try:
-                self.q.put(("done", eng.analyze(path, rec, mem)))
+                self.q.put(("done", eng.analyze_many(paths, rec, mem)))
             except Cancelled:
                 self.q.put(("cancel",))
             except Exception as exc:
@@ -1173,6 +1435,7 @@ class MainWindow:
     def _busy(self, on):
         self.btn_run.configure(state="disabled" if on else "normal")
         self.btn_stop.configure(state="normal" if on else "disabled")
+        self.btn_new.configure(state="disabled" if on else "normal")
         if on:
             self.btn_save.configure(state="disabled")
             self.btn_copy.configure(state="disabled")
@@ -1191,12 +1454,12 @@ class MainWindow:
                     self._show(m[1])
                 elif m[0] == "cancel":
                     self.prog.configure(value=0)
+                    self._refresh_selection()
                     self.status_var.set("Operazione annullata.")
-                    self._show_drop_hint(True)
                 else:
                     self.prog.configure(value=0)
+                    self._refresh_selection()
                     self.status_var.set("Errore durante il calcolo.")
-                    self._show_drop_hint(True)
                     messagebox.showerror(APP_NAME, "Si è verificato un errore:\n\n%s" % m[1])
                 return
         except queue.Empty:
@@ -1223,7 +1486,7 @@ class MainWindow:
             return [fmt_size_short(size)] + [hashes[a] for a in algos]
 
         label = res["name"]
-        if res["kind"] == "folder":
+        if res["kind"] in ("folder", "selection"):
             label += "  (impronta complessiva)"
         top = self.tree.insert("", "end", text=label, open=True, tags=("main",),
                                values=vals(res.get("total_size"), res["main"], None))
@@ -1249,6 +1512,46 @@ class MainWindow:
         self.btn_copy.configure(state="normal")
         if self.cmp_var.get().strip():
             self.compare()
+
+    def new_analysis(self):
+        """Riporta la finestra allo stato iniziale per un nuovo calcolo.
+
+        Mantiene algoritmi, opzioni e operatore; azzera tutto il resto.
+        """
+        from tkinter import messagebox
+        if self.worker and self.worker.is_alive():
+            return
+        if self.result is not None and not self.saved:
+            if not messagebox.askyesno(
+                    APP_NAME,
+                    "Il report di questa analisi non è stato salvato.\n\n"
+                    "Vuoi cancellare comunque i risultati e iniziare una nuova analisi?",
+                    icon="warning", default="no"):
+                return
+        self.result = None
+        self.saved = False
+        self.rows.clear()
+        self.tree.delete(*self.tree.get_children())
+        algos = [a for a, v in self.algo_vars.items() if v.get()] or list(DEFAULT_ALGOS)
+        self._setup_columns(algos)
+        self.sel = []
+        self.path_entry.configure(state="normal")
+        self.path_var.set("")
+        self.ref_var.set("")
+        self.cmp_var.set("")
+        self.cmp_lbl.configure(text="")
+        self.prog.configure(value=0)
+        self._path_changed()
+        self.status_var.set("Pronto per una nuova analisi.")
+        self.btn_save.configure(state="disabled")
+        self.btn_copy.configure(state="disabled")
+        self.btn_new.configure(state="disabled")
+        self._show_drop_hint(True)
+
+    def _shortcut_new(self, event=None):
+        if self.btn_new.instate(["!disabled"]):
+            self.new_analysis()
+        return "break"
 
     # -- azioni sui risultati --------------------------------------------
     def copy_row(self):
@@ -1305,6 +1608,7 @@ class MainWindow:
         except Exception as exc:
             messagebox.showerror(APP_NAME, "Impossibile salvare il report:\n\n%s" % exc)
             return
+        self.saved = True
         self.status_var.set("Report salvato: %s" % out)
         if messagebox.askyesno(APP_NAME, "Report salvato.\n\nVuoi aprirlo adesso?"):
             self._open(out)

@@ -26,10 +26,13 @@ def manifest():
 
 class ManifestTest(unittest.TestCase):
     def test_segnaposto_sostituiti(self):
+        """Pacchetto Store: tutti i dati del manifesto compilati."""
         text, _ = manifest()
         self.assertNotRegex(text, r"__[A-Z_]+__")
 
     def test_struttura(self):
+
+        """Pacchetto Store: nessun permesso di rete o di accesso a dati personali."""
         _, root = manifest()
         app = root.find("f:Applications/f:Application", NS)
         self.assertEqual(app.get("Executable"), "APPhash.exe")
@@ -39,6 +42,8 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(root.find("f:Resources/f:Resource", NS).get("Language"), "it-IT")
 
     def test_immagini_presenti(self):
+
+        """Pacchetto Store: presenti tutte le icone richieste."""
         _, root = manifest()
         ve = root.find("f:Applications/f:Application/uap:VisualElements", NS)
         refs = [root.find("f:Properties/f:Logo", NS).text,
@@ -51,6 +56,8 @@ class ManifestTest(unittest.TestCase):
             self.assertTrue(os.path.isfile(stem + ".scale-200" + ext), ref + " (scale-200)")
 
     def test_dimensioni_immagini(self):
+
+        """Pacchetto Store: icone nelle dimensioni previste."""
         from PIL import Image
         expected = {
             "StoreLogo.png": (50, 50), "StoreLogo.scale-200.png": (100, 100),
@@ -68,6 +75,8 @@ class ManifestTest(unittest.TestCase):
                 self.assertEqual(im.size, size, name)
 
     def test_versione_store(self):
+
+        """Pacchetto Store: numero di versione nel formato richiesto."""
         import sys
         sys.path.insert(0, ROOT)
         import apphash

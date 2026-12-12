@@ -20,11 +20,12 @@ e genera un report pronto da stampare o allegare.
 - Calcola in un solo passaggio più algoritmi: MD5, SHA-1, SHA-256, SHA-384, SHA-512,
   SHA3-256, BLAKE2b, CRC32.
 - Analizza **file singoli**, **cartelle** (anche con le sottocartelle) e **archivi compressi**.
-- L'elemento da analizzare si sceglie con i pulsanti oppure **trascinandolo nella finestra**
-  da Esplora file.
+- Gli elementi da analizzare si scelgono con i pulsanti oppure **trascinandoli nella
+  finestra** da Esplora file: anche più file insieme, da cartelle diverse, in un unico report.
 - Per cartelle e archivi il report contiene l'**elenco di tutti i file contenuti**, con
   dimensione e hash di ciascuno.
 - Confronta gli hash calcolati con un hash atteso.
+- Passa a una nuova analisi con un clic, senza chiudere il programma.
 - Salva il report in **PDF**, **HTML** o **testo**.
 - Apre i file in sola lettura, funziona senza connessione e non invia dati all'esterno.
 
@@ -105,11 +106,14 @@ py -m pip install -r requirements.txt
 py apphash.py
 ```
 
-Per eseguire i test:
+Per eseguire i test e ottenere il rapporto:
 
 ```bat
-py -m unittest discover -s tests -v
+py tests\run_tests.py --report Rapporto_test.txt
 ```
+
+A ogni compilazione GitHub Actions esegue i test su Windows e mostra il rapporto nella pagina
+riassuntiva dell'esecuzione; ogni release include il file `Rapporto_test_vX.Y.Z.txt`.
 
 Il pacchetto MSIX per il Microsoft Store si crea con `packaging\msix\crea_msix.ps1` (serve
 Windows SDK); GitHub Actions lo produce a ogni compilazione.
